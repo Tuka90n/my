@@ -311,21 +311,46 @@ DEFINE_BANNER_LOAD(hook_im_banner_load, "IMBanner", "load")
 DEFINE_SUPPRESS2(hook_nad_load1, "NADInterstitial", "loadAdWithApiKey:spotID:", g_blockedInterstitial)
 DEFINE_SUPPRESS2(hook_nad_load2, "NADInterstitial", "loadAdWithSpotID:apiKey:", g_blockedInterstitial)
 DEFINE_BANNER_LOAD(hook_nad_banner_load, "NADView", "load")
-static void gad_reward_complete(id self, id rewardHandler) {
-    g_blockedInterstitial++;
-    if (rewardHandler) {
-        void (^block)(void) = (void (^)(void))rewardHandler;
-        block();
-    }
+// ---- Delayed Rewarded Bypass (0.3s reward -> 0.5s dismiss) ----
+typedef struct {
+    id ad;
+    void (^rewardBlock)(void);
+} GADRewardCtx;
+
+static void gadDismissWork(void *ptr) {
+    GADRewardCtx *c = (GADRewardCtx *)ptr;
     id delegate = NULL_ID;
-    if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, S("respondsToSelector:"), S("fullScreenContentDelegate"))) {
-        delegate = msg0(self, "fullScreenContentDelegate");
+    if (c->ad && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(c->ad, S("respondsToSelector:"), S("fullScreenContentDelegate"))) {
+        delegate = msg0(c->ad, "fullScreenContentDelegate");
     }
     SEL dismissSel = S("adDidDismissFullScreenContent:");
     if (delegate && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(delegate, S("respondsToSelector:"), dismissSel)) {
-        ((void (*)(id, SEL, id))objc_msgSend)(delegate, dismissSel, self);
+        ((void (*)(id, SEL, id))objc_msgSend)(delegate, dismissSel, c->ad);
     }
+    if (c->ad) objc_release(c->ad);
+    free(c);
 }
+
+static void gadRewardWork(void *ptr) {
+    GADRewardCtx *c = (GADRewardCtx *)ptr;
+    if (c->rewardBlock) {
+        c->rewardBlock();
+        Block_release(c->rewardBlock);
+        c->rewardBlock = NULL;
+    }
+    // 報酬付与のさらに0.2秒後にクローズ通知を送る
+    dispatch_after_f(dispatch_time(0, NSEC_PER_SEC / 5), MAIN_QUEUE, c, gadDismissWork);
+}
+
+static void gad_reward_complete(id self, id rewardHandler) {
+    g_blockedInterstitial++;
+    GADRewardCtx *c = (GADRewardCtx *)malloc(sizeof(GADRewardCtx));
+    c->ad = self ? objc_retain(self) : NULL_ID;
+    c->rewardBlock = rewardHandler ? (void (^)(void))Block_copy(rewardHandler) : NULL;
+    // 0.3秒後に報酬付与を実行
+    dispatch_after_f(dispatch_time(0, (NSEC_PER_SEC * 3) / 10), MAIN_QUEUE, c, gadRewardWork);
+}
+
 static void hook_gad_rewarded_present(id self, SEL _cmd, id rootVC, id rewardHandler) {
     if (!g_enabled) {
         IMP orig = origFor("GADRewardedAd", "presentFromRootViewController:userDidEarnRewardHandler:");
@@ -334,6 +359,7 @@ static void hook_gad_rewarded_present(id self, SEL _cmd, id rootVC, id rewardHan
     }
     gad_reward_complete(self, rewardHandler);
 }
+
 static void hook_gad_rewarded_inter_present(id self, SEL _cmd, id rootVC, id rewardHandler) {
     if (!g_enabled) {
         IMP orig = origFor("GADRewardedInterstitialAd", "presentFromRootViewController:userDidEarnRewardHandler:");
@@ -342,22 +368,49 @@ static void hook_gad_rewarded_inter_present(id self, SEL _cmd, id rootVC, id rew
     }
     gad_reward_complete(self, rewardHandler);
 }
+
+typedef struct {
+    id ad;
+} MARewardCtx;
+
+static void maDismissWork(void *ptr) {
+    MARewardCtx *c = (MARewardCtx *)ptr;
+    if (c->ad) {
+        id delegate = NULL_ID;
+        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(c->ad, S("respondsToSelector:"), S("delegate"))) {
+            delegate = msg0(c->ad, "delegate");
+        }
+        SEL hideSel = S("didHideAd:");
+        if (delegate && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(delegate, S("respondsToSelector:"), hideSel)) {
+            ((void (*)(id, SEL, id))objc_msgSend)(delegate, hideSel, c->ad);
+        }
+        objc_release(c->ad);
+    }
+    free(c);
+}
+
+static void maRewardWork(void *ptr) {
+    MARewardCtx *c = (MARewardCtx *)ptr;
+    if (c->ad) {
+        id delegate = NULL_ID;
+        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(c->ad, S("respondsToSelector:"), S("delegate"))) {
+            delegate = msg0(c->ad, "delegate");
+        }
+        SEL rewardSel = S("didRewardUserForAd:withReward:");
+        if (delegate && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(delegate, S("respondsToSelector:"), rewardSel)) {
+            ((void (*)(id, SEL, id, id))objc_msgSend)(delegate, rewardSel, c->ad, NULL_ID);
+        }
+    }
+    dispatch_after_f(dispatch_time(0, NSEC_PER_SEC / 5), MAIN_QUEUE, c, maDismissWork);
+}
+
 static void trigger_ma_reward_callbacks(id self) {
     g_blockedInterstitial++;
-    id delegate = NULL_ID;
-    if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(self, S("respondsToSelector:"), S("delegate"))) {
-        delegate = msg0(self, "delegate");
-    }
-    if (!delegate) return;
-    SEL rewardSel = S("didRewardUserForAd:withReward:");
-    if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(delegate, S("respondsToSelector:"), rewardSel)) {
-        ((void (*)(id, SEL, id, id))objc_msgSend)(delegate, rewardSel, self, NULL_ID);
-    }
-    SEL hideSel = S("didHideAd:");
-    if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(delegate, S("respondsToSelector:"), hideSel)) {
-        ((void (*)(id, SEL, id))objc_msgSend)(delegate, hideSel, self);
-    }
+    MARewardCtx *c = (MARewardCtx *)malloc(sizeof(MARewardCtx));
+    c->ad = self ? objc_retain(self) : NULL_ID;
+    dispatch_after_f(dispatch_time(0, (NSEC_PER_SEC * 3) / 10), MAIN_QUEUE, c, maRewardWork);
 }
+
 static void hook_ma_rewarded_show(id self, SEL _cmd) {
     if (!g_enabled) {
         IMP orig = origFor("MARewardedAd", "showAd");
@@ -366,6 +419,7 @@ static void hook_ma_rewarded_show(id self, SEL _cmd) {
     }
     trigger_ma_reward_callbacks(self);
 }
+
 static void hook_ma_rewarded_show_p(id self, SEL _cmd, id placement) {
     if (!g_enabled) {
         IMP orig = origFor("MARewardedAd", "showAdForPlacement:");
