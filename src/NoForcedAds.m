@@ -139,15 +139,6 @@ static id makeError(void) {
 
 // GADInterstitialAd +loadWithAdUnitID:request:completionHandler:
 typedef void (^GADCompletion)(id ad, id error);
-typedef struct { GADCompletion completion; } GADFailContext;
-static void gadFailWork(void *ctx) {
-    GADFailContext *c = (GADFailContext *)ctx;
-    if (c->completion) {
-        c->completion(NULL_ID, makeError());
-        Block_release(c->completion);
-    }
-    free(c);
-}
 static void hook_gad_load(id self, SEL _cmd, id adUnitID, id request, GADCompletion completion) {
     if (!g_enabled) {
         IMP orig = origFor("GADInterstitialAd", "loadWithAdUnitID:request:completionHandler:");
@@ -156,9 +147,7 @@ static void hook_gad_load(id self, SEL _cmd, id adUnitID, id request, GADComplet
     }
     g_blockedInterstitial++;
     if (completion) {
-        GADFailContext *c = (GADFailContext *)malloc(sizeof(GADFailContext));
-        c->completion = (GADCompletion)Block_copy(completion);
-        dispatch_after_f(dispatch_time(0, NSEC_PER_SEC / 10), MAIN_QUEUE, c, gadFailWork);
+        completion(NULL_ID, makeError());
     }
 }
 
@@ -258,9 +247,7 @@ static void hook_gad_banner_load(id self, SEL _cmd, id request) {
         }                                                                                      \
         g_blockedInterstitial++;                                                               \
         if (completion) {                                                                      \
-            GADFailContext *c = (GADFailContext *)malloc(sizeof(GADFailContext));              \
-            c->completion = (GADCompletion)Block_copy(completion);                             \
-            dispatch_after_f(dispatch_time(0, NSEC_PER_SEC / 10), MAIN_QUEUE, c, gadFailWork); \
+            completion(NULL_ID, makeError());                                                  \
         }                                                                                      \
     }
 // Present suppression that notifies the delegate it failed / was dismissed,
@@ -311,76 +298,6 @@ DEFINE_BANNER_LOAD(hook_im_banner_load, "IMBanner", "load")
 DEFINE_SUPPRESS2(hook_nad_load1, "NADInterstitial", "loadAdWithApiKey:spotID:", g_blockedInterstitial)
 DEFINE_SUPPRESS2(hook_nad_load2, "NADInterstitial", "loadAdWithSpotID:apiKey:", g_blockedInterstitial)
 DEFINE_BANNER_LOAD(hook_nad_banner_load, "NADView", "load")
-// ---- Ad Video & WebView Speed-Up ----
-static void (*orig_avplayer_play)(id, SEL);
-static void (*orig_avplayer_setRate)(id, SEL, float);
-
-static void hook_avplayer_play(id self, SEL _cmd) {
-    if (orig_avplayer_play) orig_avplayer_play(self, _cmd);
-    if (g_enabled && orig_avplayer_setRate) {
-        orig_avplayer_setRate(self, S("setRate:"), 10.0f);
-    }
-}
-
-static void hook_avplayer_setRate(id self, SEL _cmd, float rate) {
-    if (g_enabled && rate > 0.0f && rate < 10.0f) {
-        rate = 10.0f;
-    }
-    if (orig_avplayer_setRate) orig_avplayer_setRate(self, _cmd, rate);
-}
-
-static void injectSpeedToWebView(id view) {
-    if (!g_enabled || !view) return;
-    Class wkCls = objc_getClass("WKWebView");
-    if (!wkCls) return;
-    if (!((BOOL (*)(id, SEL, Class))objc_msgSend)(view, S("isKindOfClass:"), wkCls)) return;
-    
-    const char *js =
-            "(function(){"
-            "  var vids = document.querySelectorAll('video');"
-            "  for(var i=0; i<vids.length; i++){"
-            "    try { vids[i].muted = true; vids[i].playbackRate = 10.0; } catch(e){}"
-            "  }"
-            "  if(window.__nfaTimerHooked) return;"
-            "  window.__nfaTimerHooked = true;"
-            "  var oTO = window.setTimeout;"
-            "  window.setTimeout = function(fn, d){"
-            "    var a = Array.prototype.slice.call(arguments, 2);"
-            "    var nd = (typeof d === 'number' && d > 50) ? Math.max(10, d / 10) : d;"
-            "    return oTO.apply(window, [fn, nd].concat(a));"
-            "  };"
-            "  var oIV = window.setInterval;"
-            "  window.setInterval = function(fn, d){"
-            "    var a = Array.prototype.slice.call(arguments, 2);"
-            "    var nd = (typeof d === 'number' && d > 50) ? Math.max(15, d / 10) : d;"
-            "    return oIV.apply(window, [fn, nd].concat(a));"
-            "  };"
-            "})();";
-    id scriptStr = nsstr(js);
-    if (scriptStr) {
-        ((void (*)(id, SEL, id, id))objc_msgSend)(view, S("evaluateJavaScript:completionHandler:"), scriptStr, NULL_ID);
-    }
-}
-
-static int g_avHooksInstalled = 0;
-static void installAVSpeedHooks(void) {
-    if (g_avHooksInstalled) return;
-    Class avCls = objc_getClass("AVPlayer");
-    if (!avCls) return;
-    Method mPlay = class_getInstanceMethod(avCls, S("play"));
-    if (mPlay) {
-        orig_avplayer_play = (void (*)(id, SEL))method_getImplementation(mPlay);
-        method_setImplementation(mPlay, (IMP)hook_avplayer_play);
-    }
-    Method mRate = class_getInstanceMethod(avCls, S("setRate:"));
-    if (mRate) {
-        orig_avplayer_setRate = (void (*)(id, SEL, float))method_getImplementation(mRate);
-        method_setImplementation(mRate, (IMP)hook_avplayer_setRate);
-    }
-    g_avHooksInstalled = 1;
-}
-
-
 
 static Hook g_hooks[] = {
     {"GADInterstitialAd", "loadWithAdUnitID:request:completionHandler:", 1, (IMP)hook_gad_load, NULL, 0},
@@ -419,7 +336,7 @@ static Hook g_hooks[] = {
     {"IMBanner", "load", 0, (IMP)hook_im_banner_load, NULL, 0},
     {"NADInterstitial", "loadAdWithApiKey:spotID:", 0, (IMP)hook_nad_load1, NULL, 0},
     {"NADInterstitial", "loadAdWithSpotID:apiKey:", 0, (IMP)hook_nad_load2, NULL, 0},
-            {"NADView", "load", 0, (IMP)hook_nad_banner_load, NULL, 0},
+    {"NADView", "load", 0, (IMP)hook_nad_banner_load, NULL, 0},
 };
 static const int g_hookCount = (int)(sizeof(g_hooks) / sizeof(g_hooks[0]));
 
@@ -469,6 +386,82 @@ static int isBannerClass(const char *name) {
         if (strcmp(name, g_bannerClasses[i]) == 0) return 1;
     }
     return 0;
+}
+
+// ---- 10x speed hooks for AVPlayer & WKWebView ----
+static IMP g_orig_av_play = NULL;
+static IMP g_orig_av_set_rate = NULL;
+static int g_av_hooks_installed = 0;
+
+static void hook_av_play(id self, SEL _cmd) {
+    if (g_orig_av_play) {
+        ((void (*)(id, SEL))g_orig_av_play)(self, _cmd);
+    }
+    if (g_enabled && self && g_orig_av_set_rate) {
+        ((void (*)(id, SEL, float))g_orig_av_set_rate)(self, S("setRate:"), 10.0f);
+    }
+}
+
+static void hook_av_set_rate(id self, SEL _cmd, float rate) {
+    float target = rate;
+    if (g_enabled && rate > 0.0f && rate < 10.0f) {
+        target = 10.0f;
+    }
+    if (g_orig_av_set_rate) {
+        ((void (*)(id, SEL, float))g_orig_av_set_rate)(self, _cmd, target);
+    }
+}
+
+static void installAVSpeedHooks(void) {
+    if (g_av_hooks_installed) return;
+    Class avCls = objc_getClass("AVPlayer");
+    if (!avCls) return;
+    Method playM = class_getInstanceMethod(avCls, S("play"));
+    Method rateM = class_getInstanceMethod(avCls, S("setRate:"));
+    if (!playM && !rateM) return;
+    if (playM) {
+        g_orig_av_play = method_getImplementation(playM);
+        method_setImplementation(playM, (IMP)hook_av_play);
+    }
+    if (rateM) {
+        g_orig_av_set_rate = method_getImplementation(rateM);
+        method_setImplementation(rateM, (IMP)hook_av_set_rate);
+    }
+    g_av_hooks_installed = 1;
+}
+
+static void injectSpeedToWebView(id view) {
+    if (!g_enabled || !view) return;
+    Class wkCls = objc_getClass("WKWebView");
+    if (!wkCls) return;
+    if (!((BOOL (*)(id, SEL, Class))objc_msgSend)(view, S("isKindOfClass:"), wkCls)) return;
+    const char *js =
+        "(function(){"
+        "var vids=document.querySelectorAll('video');"
+        "for(var i=0;i<vids.length;i++){"
+        "try{vids[i].muted=true;vids[i].playbackRate=10.0;}catch(e){}"
+        "}"
+        "if(!window.__nfaTimerHooked){"
+        "window.__nfaTimerHooked=true;"
+        "var origTO=window.setTimeout;"
+        "var origTI=window.setInterval;"
+        "window.setTimeout=function(fn,d){"
+        "var args=Array.prototype.slice.call(arguments);"
+        "if(typeof d==='number'&&d>50){args[1]=Math.max(1,Math.floor(d/10));}"
+        "return origTO.apply(this,args);"
+        "};"
+        "window.setInterval=function(fn,d){"
+        "var args=Array.prototype.slice.call(arguments);"
+        "if(typeof d==='number'&&d>50){args[1]=Math.max(1,Math.floor(d/10));}"
+        "return origTI.apply(this,args);"
+        "};"
+        "}"
+        "})();";
+    id jsStr = nsstr(js);
+    SEL evalSel = S("evaluateJavaScript:completionHandler:");
+    if (jsStr && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(view, S("respondsToSelector:"), evalSel)) {
+        ((void (*)(id, SEL, id, id))objc_msgSend)(view, evalSel, jsStr, NULL_ID);
+    }
 }
 
 static void scanView(id view, int depth, int *budget) {
@@ -641,7 +634,7 @@ static void ensureOverlay(void) {
     if (!g_button) {
         g_button = ((id (*)(id, SEL, NSInteger))objc_msgSend)((id)g_buttonClass, S("buttonWithType:"), 0);
         if (!g_button) return;
-        objc_retain(g_button);
+        msg0(g_button, "retain");
         CGRect bounds = ((CGRect (*)(id, SEL))objc_msgSend)(window, S("bounds"));
         CGRect frame = {{bounds.size.width - 92, 54}, {84, 32}};
         ((void (*)(id, SEL, CGRect))objc_msgSend)(g_button, S("setFrame:"), frame);
