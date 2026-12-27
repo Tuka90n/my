@@ -327,7 +327,9 @@ static void gadDismissWork(void *ptr) {
     if (delegate && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(delegate, S("respondsToSelector:"), dismissSel)) {
         ((void (*)(id, SEL, id))objc_msgSend)(delegate, dismissSel, c->ad);
     }
-    if (c->ad) objc_release(c->ad);
+    if (c->ad) {
+        ((void (*)(id, SEL))objc_msgSend)(c->ad, S("release"));
+    }
     free(c);
 }
 
@@ -338,16 +340,14 @@ static void gadRewardWork(void *ptr) {
         Block_release(c->rewardBlock);
         c->rewardBlock = NULL;
     }
-    // 報酬付与のさらに0.2秒後にクローズ通知を送る
     dispatch_after_f(dispatch_time(0, NSEC_PER_SEC / 5), MAIN_QUEUE, c, gadDismissWork);
 }
 
 static void gad_reward_complete(id self, id rewardHandler) {
     g_blockedInterstitial++;
     GADRewardCtx *c = (GADRewardCtx *)malloc(sizeof(GADRewardCtx));
-    c->ad = self ? objc_retain(self) : NULL_ID;
+    c->ad = self ? msg0(self, "retain") : NULL_ID;
     c->rewardBlock = rewardHandler ? (void (^)(void))Block_copy(rewardHandler) : NULL;
-    // 0.3秒後に報酬付与を実行
     dispatch_after_f(dispatch_time(0, (NSEC_PER_SEC * 3) / 10), MAIN_QUEUE, c, gadRewardWork);
 }
 
@@ -384,7 +384,7 @@ static void maDismissWork(void *ptr) {
         if (delegate && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(delegate, S("respondsToSelector:"), hideSel)) {
             ((void (*)(id, SEL, id))objc_msgSend)(delegate, hideSel, c->ad);
         }
-        objc_release(c->ad);
+        ((void (*)(id, SEL))objc_msgSend)(c->ad, S("release"));
     }
     free(c);
 }
@@ -407,7 +407,7 @@ static void maRewardWork(void *ptr) {
 static void trigger_ma_reward_callbacks(id self) {
     g_blockedInterstitial++;
     MARewardCtx *c = (MARewardCtx *)malloc(sizeof(MARewardCtx));
-    c->ad = self ? objc_retain(self) : NULL_ID;
+    c->ad = self ? msg0(self, "retain") : NULL_ID;
     dispatch_after_f(dispatch_time(0, (NSEC_PER_SEC * 3) / 10), MAIN_QUEUE, c, maRewardWork);
 }
 
@@ -428,6 +428,7 @@ static void hook_ma_rewarded_show_p(id self, SEL _cmd, id placement) {
     }
     trigger_ma_reward_callbacks(self);
 }
+
 
 static Hook g_hooks[] = {
     {"GADInterstitialAd", "loadWithAdUnitID:request:completionHandler:", 1, (IMP)hook_gad_load, NULL, 0},
