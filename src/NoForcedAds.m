@@ -311,123 +311,75 @@ DEFINE_BANNER_LOAD(hook_im_banner_load, "IMBanner", "load")
 DEFINE_SUPPRESS2(hook_nad_load1, "NADInterstitial", "loadAdWithApiKey:spotID:", g_blockedInterstitial)
 DEFINE_SUPPRESS2(hook_nad_load2, "NADInterstitial", "loadAdWithSpotID:apiKey:", g_blockedInterstitial)
 DEFINE_BANNER_LOAD(hook_nad_banner_load, "NADView", "load")
-// ---- Delayed Rewarded Bypass (0.3s reward -> 0.5s dismiss) ----
-typedef struct {
-    id ad;
-    void (^rewardBlock)(void);
-} GADRewardCtx;
+// ---- Ad Video & WebView Speed-Up ----
+static void (*orig_avplayer_play)(id, SEL);
+static void (*orig_avplayer_setRate)(id, SEL, float);
 
-static void gadDismissWork(void *ptr) {
-    GADRewardCtx *c = (GADRewardCtx *)ptr;
-    id delegate = NULL_ID;
-    if (c->ad && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(c->ad, S("respondsToSelector:"), S("fullScreenContentDelegate"))) {
-        delegate = msg0(c->ad, "fullScreenContentDelegate");
+static void hook_avplayer_play(id self, SEL _cmd) {
+    if (orig_avplayer_play) orig_avplayer_play(self, _cmd);
+    if (g_enabled && orig_avplayer_setRate) {
+        orig_avplayer_setRate(self, S("setRate:"), 10.0f);
     }
-    SEL dismissSel = S("adDidDismissFullScreenContent:");
-    if (delegate && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(delegate, S("respondsToSelector:"), dismissSel)) {
-        ((void (*)(id, SEL, id))objc_msgSend)(delegate, dismissSel, c->ad);
-    }
-    if (c->ad) {
-        ((void (*)(id, SEL))objc_msgSend)(c->ad, S("release"));
-    }
-    free(c);
 }
 
-static void gadRewardWork(void *ptr) {
-    GADRewardCtx *c = (GADRewardCtx *)ptr;
-    if (c->rewardBlock) {
-        c->rewardBlock();
-        Block_release(c->rewardBlock);
-        c->rewardBlock = NULL;
+static void hook_avplayer_setRate(id self, SEL _cmd, float rate) {
+    if (g_enabled && rate > 0.0f && rate < 10.0f) {
+        rate = 10.0f;
     }
-    dispatch_after_f(dispatch_time(0, NSEC_PER_SEC / 5), MAIN_QUEUE, c, gadDismissWork);
+    if (orig_avplayer_setRate) orig_avplayer_setRate(self, _cmd, rate);
 }
 
-static void gad_reward_complete(id self, id rewardHandler) {
-    g_blockedInterstitial++;
-    GADRewardCtx *c = (GADRewardCtx *)malloc(sizeof(GADRewardCtx));
-    c->ad = self ? msg0(self, "retain") : NULL_ID;
-    c->rewardBlock = rewardHandler ? (void (^)(void))Block_copy(rewardHandler) : NULL;
-    dispatch_after_f(dispatch_time(0, (NSEC_PER_SEC * 3) / 10), MAIN_QUEUE, c, gadRewardWork);
-}
-
-static void hook_gad_rewarded_present(id self, SEL _cmd, id rootVC, id rewardHandler) {
-    if (!g_enabled) {
-        IMP orig = origFor("GADRewardedAd", "presentFromRootViewController:userDidEarnRewardHandler:");
-        if (orig) ((void (*)(id, SEL, id, id))orig)(self, _cmd, rootVC, rewardHandler);
-        return;
+static void injectSpeedToWebView(id view) {
+    if (!g_enabled || !view) return;
+    Class wkCls = objc_getClass("WKWebView");
+    if (!wkCls) return;
+    if (!((BOOL (*)(id, SEL, Class))objc_msgSend)(view, S("isKindOfClass:"), wkCls)) return;
+    
+    const char *js =
+            "(function(){"
+            "  var vids = document.querySelectorAll('video');"
+            "  for(var i=0; i<vids.length; i++){"
+            "    try { vids[i].muted = true; vids[i].playbackRate = 10.0; } catch(e){}"
+            "  }"
+            "  if(window.__nfaTimerHooked) return;"
+            "  window.__nfaTimerHooked = true;"
+            "  var oTO = window.setTimeout;"
+            "  window.setTimeout = function(fn, d){"
+            "    var a = Array.prototype.slice.call(arguments, 2);"
+            "    var nd = (typeof d === 'number' && d > 50) ? Math.max(10, d / 10) : d;"
+            "    return oTO.apply(window, [fn, nd].concat(a));"
+            "  };"
+            "  var oIV = window.setInterval;"
+            "  window.setInterval = function(fn, d){"
+            "    var a = Array.prototype.slice.call(arguments, 2);"
+            "    var nd = (typeof d === 'number' && d > 50) ? Math.max(15, d / 10) : d;"
+            "    return oIV.apply(window, [fn, nd].concat(a));"
+            "  };"
+            "})();";
+    id scriptStr = nsstr(js);
+    if (scriptStr) {
+        ((void (*)(id, SEL, id, id))objc_msgSend)(view, S("evaluateJavaScript:completionHandler:"), scriptStr, NULL_ID);
     }
-    gad_reward_complete(self, rewardHandler);
 }
 
-static void hook_gad_rewarded_inter_present(id self, SEL _cmd, id rootVC, id rewardHandler) {
-    if (!g_enabled) {
-        IMP orig = origFor("GADRewardedInterstitialAd", "presentFromRootViewController:userDidEarnRewardHandler:");
-        if (orig) ((void (*)(id, SEL, id, id))orig)(self, _cmd, rootVC, rewardHandler);
-        return;
+static int g_avHooksInstalled = 0;
+static void installAVSpeedHooks(void) {
+    if (g_avHooksInstalled) return;
+    Class avCls = objc_getClass("AVPlayer");
+    if (!avCls) return;
+    Method mPlay = class_getInstanceMethod(avCls, S("play"));
+    if (mPlay) {
+        orig_avplayer_play = (void (*)(id, SEL))method_getImplementation(mPlay);
+        method_setImplementation(mPlay, (IMP)hook_avplayer_play);
     }
-    gad_reward_complete(self, rewardHandler);
-}
-
-typedef struct {
-    id ad;
-} MARewardCtx;
-
-static void maDismissWork(void *ptr) {
-    MARewardCtx *c = (MARewardCtx *)ptr;
-    if (c->ad) {
-        id delegate = NULL_ID;
-        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(c->ad, S("respondsToSelector:"), S("delegate"))) {
-            delegate = msg0(c->ad, "delegate");
-        }
-        SEL hideSel = S("didHideAd:");
-        if (delegate && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(delegate, S("respondsToSelector:"), hideSel)) {
-            ((void (*)(id, SEL, id))objc_msgSend)(delegate, hideSel, c->ad);
-        }
-        ((void (*)(id, SEL))objc_msgSend)(c->ad, S("release"));
+    Method mRate = class_getInstanceMethod(avCls, S("setRate:"));
+    if (mRate) {
+        orig_avplayer_setRate = (void (*)(id, SEL, float))method_getImplementation(mRate);
+        method_setImplementation(mRate, (IMP)hook_avplayer_setRate);
     }
-    free(c);
+    g_avHooksInstalled = 1;
 }
 
-static void maRewardWork(void *ptr) {
-    MARewardCtx *c = (MARewardCtx *)ptr;
-    if (c->ad) {
-        id delegate = NULL_ID;
-        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(c->ad, S("respondsToSelector:"), S("delegate"))) {
-            delegate = msg0(c->ad, "delegate");
-        }
-        SEL rewardSel = S("didRewardUserForAd:withReward:");
-        if (delegate && ((BOOL (*)(id, SEL, SEL))objc_msgSend)(delegate, S("respondsToSelector:"), rewardSel)) {
-            ((void (*)(id, SEL, id, id))objc_msgSend)(delegate, rewardSel, c->ad, NULL_ID);
-        }
-    }
-    dispatch_after_f(dispatch_time(0, NSEC_PER_SEC / 5), MAIN_QUEUE, c, maDismissWork);
-}
-
-static void trigger_ma_reward_callbacks(id self) {
-    g_blockedInterstitial++;
-    MARewardCtx *c = (MARewardCtx *)malloc(sizeof(MARewardCtx));
-    c->ad = self ? msg0(self, "retain") : NULL_ID;
-    dispatch_after_f(dispatch_time(0, (NSEC_PER_SEC * 3) / 10), MAIN_QUEUE, c, maRewardWork);
-}
-
-static void hook_ma_rewarded_show(id self, SEL _cmd) {
-    if (!g_enabled) {
-        IMP orig = origFor("MARewardedAd", "showAd");
-        if (orig) ((void (*)(id, SEL))orig)(self, _cmd);
-        return;
-    }
-    trigger_ma_reward_callbacks(self);
-}
-
-static void hook_ma_rewarded_show_p(id self, SEL _cmd, id placement) {
-    if (!g_enabled) {
-        IMP orig = origFor("MARewardedAd", "showAdForPlacement:");
-        if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, placement);
-        return;
-    }
-    trigger_ma_reward_callbacks(self);
-}
 
 
 static Hook g_hooks[] = {
@@ -468,11 +420,6 @@ static Hook g_hooks[] = {
     {"NADInterstitial", "loadAdWithApiKey:spotID:", 0, (IMP)hook_nad_load1, NULL, 0},
     {"NADInterstitial", "loadAdWithSpotID:apiKey:", 0, (IMP)hook_nad_load2, NULL, 0},
             {"NADView", "load", 0, (IMP)hook_nad_banner_load, NULL, 0},
-            {"GADRewardedAd", "presentFromRootViewController:userDidEarnRewardHandler:", 0, (IMP)hook_gad_rewarded_present, NULL, 0},
-            {"GADRewardedInterstitialAd", "presentFromRootViewController:userDidEarnRewardHandler:", 0, (IMP)hook_gad_rewarded_inter_present, NULL, 0},
-            {"MARewardedAd", "showAd", 0, (IMP)hook_ma_rewarded_show, NULL, 0},
-            {"MARewardedAd", "showAdForPlacement:", 0, (IMP)hook_ma_rewarded_show_p, NULL, 0},
-
 };
 static const int g_hookCount = (int)(sizeof(g_hooks) / sizeof(g_hooks[0]));
 
@@ -528,6 +475,7 @@ static void scanView(id view, int depth, int *budget) {
     if (!view || depth > 12 || *budget <= 0) return;
     (*budget)--;
     if (view != g_button) {
+        injectSpeedToWebView(view);
         const char *name = class_getName(object_getClass(view));
         if (name && isBannerClass(name)) {
             BOOL hidden = msg_bool0(view, "isHidden");
@@ -755,6 +703,7 @@ static void tick(void *ctx) {
     (void)ctx;
     loadState();
     installHooks();
+    installAVSpeedHooks();
     ensureOverlay();
     id window = keyWindow();
     if (window) {
