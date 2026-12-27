@@ -87,7 +87,7 @@ static id nsstr(const char *utf8) {
 }
 
 // ---- state ----
-static int g_enabled = 1;          // blocking ON by default
+static int g_mode = 0; // 0: suppress+10x, 1: fast-forward(10x), 2: OFF          // blocking ON by default
 static int g_stateLoaded = 0;
 static long g_blockedInterstitial = 0;
 static long g_blockedBanner = 0;
@@ -100,10 +100,14 @@ static void loadState(void) {
     if (!defaultsCls) return;
     id defaults = msg0((id)defaultsCls, "standardUserDefaults");
     if (!defaults) return;
-    id key = nsstr("NoForcedAdsEnabled");
+    id key = nsstr("NoForcedAdsMode");
     id value = msg_id(defaults, "objectForKey:", key);
     if (value) {
-        g_enabled = ((BOOL (*)(id, SEL, id))objc_msgSend)(defaults, S("boolForKey:"), key) ? 1 : 0;
+        NSInteger mode = ((NSInteger (*)(id, SEL, id))objc_msgSend)(defaults, S("integerForKey:"), key);
+        if (mode < 0 || mode > 2) mode = 0;
+        g_mode = (int)mode;
+    } else {
+        g_mode = 0;
     }
     g_stateLoaded = 1;
 }
@@ -113,8 +117,8 @@ static void saveState(void) {
     if (!defaultsCls) return;
     id defaults = msg0((id)defaultsCls, "standardUserDefaults");
     if (!defaults) return;
-    ((void (*)(id, SEL, BOOL, id))objc_msgSend)(defaults, S("setBool:forKey:"),
-                                                g_enabled ? YES : NO, nsstr("NoForcedAdsEnabled"));
+    ((void (*)(id, SEL, NSInteger, id))objc_msgSend)(defaults, S("setInteger:forKey:"),
+                                                   (NSInteger)g_mode, nsstr("NoForcedAdsMode"));
     msg0(defaults, "synchronize");
 }
 
@@ -140,7 +144,7 @@ static id makeError(void) {
 // GADInterstitialAd +loadWithAdUnitID:request:completionHandler:
 typedef void (^GADCompletion)(id ad, id error);
 static void hook_gad_load(id self, SEL _cmd, id adUnitID, id request, GADCompletion completion) {
-    if (!g_enabled) {
+    if (g_mode != 0) {
         IMP orig = origFor("GADInterstitialAd", "loadWithAdUnitID:request:completionHandler:");
         if (orig) ((void (*)(id, SEL, id, id, GADCompletion))orig)(self, _cmd, adUnitID, request, completion);
         return;
@@ -153,7 +157,7 @@ static void hook_gad_load(id self, SEL _cmd, id adUnitID, id request, GADComplet
 
 // GADInterstitialAd -presentFromRootViewController: (backstop)
 static void hook_gad_present(id self, SEL _cmd, id rootVC) {
-    if (!g_enabled) {
+    if (g_mode != 0) {
         IMP orig = origFor("GADInterstitialAd", "presentFromRootViewController:");
         if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, rootVC);
         return;
@@ -173,7 +177,7 @@ static void hook_gad_present(id self, SEL _cmd, id rootVC) {
 // original can be called when blocking is OFF.
 #define DEFINE_SUPPRESS(name, className, selName, counter)                                     \
     static void name(id self, SEL _cmd) {                                                      \
-        if (!g_enabled) {                                                                      \
+        if (g_mode != 0) {                                                                      \
             IMP orig = origFor(className, selName);                                            \
             if (orig) ((void (*)(id, SEL))orig)(self, _cmd);                                   \
             return;                                                                            \
@@ -182,7 +186,7 @@ static void hook_gad_present(id self, SEL _cmd, id rootVC) {
     }
 #define DEFINE_SUPPRESS1(name, className, selName, counter)                                    \
     static void name(id self, SEL _cmd, id arg) {                                              \
-        if (!g_enabled) {                                                                      \
+        if (g_mode != 0) {                                                                      \
             IMP orig = origFor(className, selName);                                            \
             if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, arg);                          \
             return;                                                                            \
@@ -191,7 +195,7 @@ static void hook_gad_present(id self, SEL _cmd, id rootVC) {
     }
 #define DEFINE_SUPPRESS2(name, className, selName, counter)                                    \
     static void name(id self, SEL _cmd, id a, id b) {                                          \
-        if (!g_enabled) {                                                                      \
+        if (g_mode != 0) {                                                                      \
             IMP orig = origFor(className, selName);                                            \
             if (orig) ((void (*)(id, SEL, id, id))orig)(self, _cmd, a, b);                     \
             return;                                                                            \
@@ -200,7 +204,7 @@ static void hook_gad_present(id self, SEL _cmd, id rootVC) {
     }
 #define DEFINE_BANNER_LOAD(name, className, selName)                                           \
     static void name(id self, SEL _cmd) {                                                      \
-        if (!g_enabled) {                                                                      \
+        if (g_mode != 0) {                                                                      \
             IMP orig = origFor(className, selName);                                            \
             if (orig) ((void (*)(id, SEL))orig)(self, _cmd);                                   \
             return;                                                                            \
@@ -225,7 +229,7 @@ DEFINE_SUPPRESS1(hook_an_show, "ANInterstitialAd", "displayAdFromViewController:
 
 // GADBannerView -loadRequest:
 static void hook_gad_banner_load(id self, SEL _cmd, id request) {
-    if (!g_enabled) {
+    if (g_mode != 0) {
         IMP orig = origFor("GADBannerView", "loadRequest:");
         if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, request);
         return;
@@ -240,7 +244,7 @@ static void hook_gad_banner_load(id self, SEL _cmd, id request) {
 // completion(ad, error) is called back with an error, like a no-fill.
 #define DEFINE_LOAD_FAIL3(name, className, selName)                                            \
     static void name(id self, SEL _cmd, id a, id b, GADCompletion completion) {                \
-        if (!g_enabled) {                                                                      \
+        if (g_mode != 0) {                                                                      \
             IMP orig = origFor(className, selName);                                            \
             if (orig) ((void (*)(id, SEL, id, id, GADCompletion))orig)(self, _cmd, a, b, completion); \
             return;                                                                            \
@@ -254,7 +258,7 @@ static void hook_gad_banner_load(id self, SEL _cmd, id request) {
 // so games waiting on a close callback can move on.
 #define DEFINE_PRESENT_FAIL(name, className, selName, delegateSel, failSel)                    \
     static void name(id self, SEL _cmd, id rootVC) {                                           \
-        if (!g_enabled) {                                                                      \
+        if (g_mode != 0) {                                                                      \
             IMP orig = origFor(className, selName);                                            \
             if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, rootVC);                      \
             return;                                                                            \
@@ -397,14 +401,14 @@ static void hook_av_play(id self, SEL _cmd) {
     if (g_orig_av_play) {
         ((void (*)(id, SEL))g_orig_av_play)(self, _cmd);
     }
-    if (g_enabled && self && g_orig_av_set_rate) {
+    if ((g_mode == 0 || g_mode == 1) && self && g_orig_av_set_rate) {
         ((void (*)(id, SEL, float))g_orig_av_set_rate)(self, S("setRate:"), 10.0f);
     }
 }
 
 static void hook_av_set_rate(id self, SEL _cmd, float rate) {
     float target = rate;
-    if (g_enabled && rate > 0.0f && rate < 10.0f) {
+    if ((g_mode == 0 || g_mode == 1) && rate > 0.0f && rate < 10.0f) {
         target = 10.0f;
     }
     if (g_orig_av_set_rate) {
@@ -431,7 +435,7 @@ static void installAVSpeedHooks(void) {
 }
 
 static void injectSpeedToWebView(id view) {
-    if (!g_enabled || !view) return;
+    if (!(g_mode == 0 || g_mode == 1) || !view) return;
     Class wkCls = objc_getClass("WKWebView");
     if (!wkCls) return;
     if (!((BOOL (*)(id, SEL, Class))objc_msgSend)(view, S("isKindOfClass:"), wkCls)) return;
@@ -472,10 +476,10 @@ static void scanView(id view, int depth, int *budget) {
         const char *name = class_getName(object_getClass(view));
         if (name && isBannerClass(name)) {
             BOOL hidden = msg_bool0(view, "isHidden");
-            if (g_enabled && !hidden) {
+            if (g_mode == 0 && !hidden) {
                 msg_void_bool(view, "setHidden:", YES);
                 g_blockedBanner++;
-            } else if (!g_enabled && hidden) {
+            } else if (g_mode != 0 && hidden) {
                 msg_void_bool(view, "setHidden:", NO);
             }
         }
@@ -505,115 +509,101 @@ static id keyWindow(void) {
     return NULL_ID;
 }
 
+static const char *modeLabel(int mode) {
+    if (mode == 0) return "\xe6\x8a\x91\xe5\x88\xb6\xe4\xb8\xad"; // 抑制中
+    if (mode == 1) return "\xe6\x97\xa9\xe9\x80\x81\xe3\x82\x8a"; // 早送り
+    return "OFF";
+}
+
 static void updateButtonTitle(void) {
     if (!g_button) return;
-    // Label shows the suppression state: 抑制中 = blocking, 抑制OFF = allowed.
-    id title = nsstr(g_enabled ? "\xe6\x8a\x91\xe5\x88\xb6\xe4\xb8\xad" : "\xe6\x8a\x91\xe5\x88\xb6OFF");
+    id title = nsstr(modeLabel(g_mode));
     ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(g_button, S("setTitle:forState:"), title, 0);
+    id bg = NULL_ID;
+    Class colCls = objc_getClass("UIColor");
+    if (colCls) {
+        if (g_mode == 0) {
+            bg = ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))objc_msgSend)(
+                (id)colCls, S("colorWithRed:green:blue:alpha:"), 0.10, 0.55, 0.28, 0.90);
+        } else if (g_mode == 1) {
+            bg = ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))objc_msgSend)(
+                (id)colCls, S("colorWithRed:green:blue:alpha:"), 0.85, 0.52, 0.05, 0.92);
+        } else {
+            bg = ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))objc_msgSend)(
+                (id)colCls, S("colorWithRed:green:blue:alpha:"), 0.45, 0.45, 0.48, 0.85);
+        }
+    }
+    if (bg) msg_id(g_button, "setBackgroundColor:", bg);
+}
+
+static void showDiagnostic(void) {
+    Class alertCls = objc_getClass("UIAlertController");
+    Class actCls = objc_getClass("UIAlertAction");
+    if (!alertCls || !actCls) return;
+    int installed = 0;
+    int total = (int)(sizeof(g_hooks) / sizeof(g_hooks[0]));
+    for (int i = 0; i < total; i++) {
+        if (g_hooks[i].installed) installed++;
+    }
+    char buf[512];
+    snprintf(buf, sizeof(buf),
+             "Mode: %s (%d)\n"
+             "Hooks installed: %d/%d\n"
+             "Blocked interstitials: %d\n"
+             "Blocked banners: %d\n"
+             "AV hooks: %d",
+             modeLabel(g_mode), g_mode,
+             installed, total, g_blockedInterstitial, g_blockedBanner, g_av_hooks_installed);
+    id alert = ((id (*)(id, SEL, id, id, NSInteger))objc_msgSend)(
+        (id)alertCls, S("alertControllerWithTitle:message:preferredStyle:"),
+        nsstr("NoForcedAds"), nsstr(buf), 1);
+    if (!alert) return;
+    id ok = ((id (*)(id, SEL, id, NSInteger, id))objc_msgSend)(
+        (id)actCls, S("actionWithTitle:style:handler:"), nsstr("OK"), 0, NULL_ID);
+    if (ok) msg_id(alert, "addAction:", ok);
+    id win = keyWindow();
+    id vc = win ? msg0(win, "rootViewController") : NULL_ID;
+    while (vc && msg0(vc, "presentedViewController")) {
+        vc = msg0(vc, "presentedViewController");
+    }
+    if (vc) {
+        ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
+            vc, S("presentViewController:animated:completion:"), alert, YES, NULL_ID);
+    }
 }
 
 static void nfaToggle(id self, SEL _cmd, id sender) {
     (void)self; (void)_cmd; (void)sender;
-    g_enabled = g_enabled ? 0 : 1;
+    g_mode = (g_mode + 1) % 3;
     saveState();
     updateButtonTitle();
-    id window = keyWindow();
-    if (window) {
+    id win = keyWindow();
+    if (win) {
         int budget = 3000;
-        scanView(window, 0, &budget);
+        scanView(win, 0, &budget);
     }
 }
 
 static void nfaPan(id self, SEL _cmd, id gesture) {
-    (void)_cmd;
-    id superview = msg0(self, "superview");
+    (void)self; (void)_cmd;
+    if (!g_button || !gesture) return;
+    id superview = msg0(g_button, "superview");
     if (!superview) return;
-    CGPoint translation = ((CGPoint (*)(id, SEL, id))objc_msgSend)(gesture, S("translationInView:"), superview);
-    CGPoint center = ((CGPoint (*)(id, SEL))objc_msgSend)(self, S("center"));
-    center.x += translation.x;
-    center.y += translation.y;
-    ((void (*)(id, SEL, CGPoint))objc_msgSend)(self, S("setCenter:"), center);
-    CGPoint zero = {0, 0};
-    ((void (*)(id, SEL, CGPoint, id))objc_msgSend)(gesture, S("setTranslation:inView:"), zero, superview);
-}
-
-static void showDiagnostic(void) {
-    id window = keyWindow();
-    if (!window) return;
-    id rootVC = msg0(window, "rootViewController");
-    if (!rootVC) return;
-    id presented = msg0(rootVC, "presentedViewController");
-    int guard = 0;
-    while (presented && guard++ < 8) {
-        rootVC = presented;
-        presented = msg0(rootVC, "presentedViewController");
-    }
-
-    static const char *detect[] = {
-        "GADInterstitialAd", "GADBannerView", "MAInterstitialAd", "MAAdView",
-        "IronSource", "LPMInterstitialAd", "FBInterstitialAd", "FBAdView",
-        "ANInterstitialAd", "UnityAds", "GADAppOpenAd", "MAAppOpenAd",
-        "PAGLInterstitialAd", "PAGLAppOpenAd", "CHBInterstitial",
-        "IMInterstitial", "NADInterstitial", "MTGSDK", "VungleSDK", NULL
-    };
-    static const char *rewarded[] = {
-        "GADRewardedAd", "MARewardedAd", "LPMRewardedAd",
-        "PAGRewardedAd", "CHBRewarded", "GADRewardedInterstitialAd", NULL
-    };
-
-    char buf[1600];
-    int off = 0;
-    off += snprintf(buf + off, sizeof(buf) - off,
-                    "NoForcedAds 0.2.0\n\xe5\xba\x83\xe5\x91\x8a\xe6\x8a\x91\xe5\x88\xb6: %s\n"
-                    "\xe6\xad\xa2\xe3\x82\x81\xe3\x81\x9f\xe5\x85\xa8\xe7\x94\xbb\xe9\x9d\xa2: %ld / "
-                    "\xe3\x83\x90\xe3\x83\x8a\xe3\x83\xbc: %ld\n\n"
-                    "\xe6\xa4\x9c\xe5\x87\xba\xe3\x81\x97\xe3\x81\x9fSDK:\n",
-                    g_enabled ? "ON" : "OFF", g_blockedInterstitial, g_blockedBanner);
-    int found = 0;
-    for (int i = 0; detect[i]; i++) {
-        if (objc_getClass(detect[i])) {
-            off += snprintf(buf + off, sizeof(buf) - off, "  %s\n", detect[i]);
-            found++;
-        }
-    }
-    if (!found) {
-        off += snprintf(buf + off, sizeof(buf) - off,
-                        "  (\xe3\x81\xaa\xe3\x81\x97)\n");
-    }
-    off += snprintf(buf + off, sizeof(buf) - off,
-                    "\n\xe5\xa0\xb1\xe9\x85\xac\xe5\xba\x83\xe5\x91\x8a(\xe8\xa7\xa6\xe3\x82\x8c\xe3\x81\xa6\xe3\x81\x84\xe3\x81\xaa\xe3\x81\x84):\n");
-    int foundR = 0;
-    for (int i = 0; rewarded[i]; i++) {
-        if (objc_getClass(rewarded[i])) {
-            off += snprintf(buf + off, sizeof(buf) - off, "  %s\n", rewarded[i]);
-            foundR++;
-        }
-    }
-    if (!foundR) {
-        off += snprintf(buf + off, sizeof(buf) - off, "  (\xe3\x81\xaa\xe3\x81\x97)\n");
-    }
-    int installed = 0;
-    for (int i = 0; i < g_hookCount; i++) if (g_hooks[i].installed) installed++;
-    off += snprintf(buf + off, sizeof(buf) - off,
-                    "\n\xe3\x83\x95\xe3\x83\x83\xe3\x82\xaf: %d/%d",
-                    installed, g_hookCount);
-    Class alertCls = objc_getClass("UIAlertController");
-    Class actionCls = objc_getClass("UIAlertAction");
-    if (!alertCls || !actionCls) return;
-    id alert = ((id (*)(id, SEL, id, id, NSInteger))objc_msgSend)(
-        (id)alertCls, S("alertControllerWithTitle:message:preferredStyle:"),
-        nsstr("NoForcedAds"), nsstr(buf), 1);
-    id ok = ((id (*)(id, SEL, id, NSInteger, id))objc_msgSend)(
-        (id)actionCls, S("actionWithTitle:style:handler:"), nsstr("OK"), 0, NULL_ID);
-    msg_id(alert, "addAction:", ok);
-    ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
-        rootVC, S("presentViewController:animated:completion:"), alert, YES, NULL_ID);
+    CGPoint tr = ((CGPoint (*)(id, SEL, id))objc_msgSend)(gesture, S("translationInView:"), superview);
+    CGRect fr = ((CGRect (*)(id, SEL))objc_msgSend)(g_button, S("frame"));
+    fr.origin.x += tr.x;
+    fr.origin.y += tr.y;
+    ((void (*)(id, SEL, CGRect))objc_msgSend)(g_button, S("setFrame:"), fr);
+    ((void (*)(id, SEL, CGPoint, id))objc_msgSend)(gesture, S("setTranslation:inView:"), (CGPoint){0, 0}, superview);
 }
 
 static void nfaLongPress(id self, SEL _cmd, id gesture) {
     (void)self; (void)_cmd;
-    NSInteger state = ((NSInteger (*)(id, SEL))objc_msgSend)(gesture, S("state"));
-    if (state == 1) showDiagnostic();  // UIGestureRecognizerStateBegan
+    if (!gesture) return;
+    NSInteger st = ((NSInteger (*)(id, SEL))objc_msgSend)(gesture, S("state"));
+    if (st == 1) { // UIGestureRecognizerStateBegan
+        showDiagnostic();
+    }
 }
 
 static void ensureOverlay(void) {
