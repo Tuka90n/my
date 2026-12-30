@@ -559,17 +559,17 @@ static void updateButtonTitle(void) {
     id title = nsstr(modeLabel(g_mode));
     ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(g_button, S("setTitle:forState:"), title, 0);
     id bg = NULL_ID;
-    Class colCls = objc_getClass("UIColor");
-    if (colCls) {
+    Class colorCls = objc_getClass("UIColor");
+    if (colorCls) {
         if (g_mode == 0) {
             bg = ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))objc_msgSend)(
-                (id)colCls, S("colorWithRed:green:blue:alpha:"), 0.10, 0.55, 0.28, 0.90);
+                (id)colorCls, S("colorWithRed:green:blue:alpha:"), 0.10, 0.55, 0.28, 0.90);
         } else if (g_mode == 1) {
             bg = ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))objc_msgSend)(
-                (id)colCls, S("colorWithRed:green:blue:alpha:"), 0.85, 0.52, 0.05, 0.92);
+                (id)colorCls, S("colorWithRed:green:blue:alpha:"), 0.85, 0.52, 0.05, 0.92);
         } else {
             bg = ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))objc_msgSend)(
-                (id)colCls, S("colorWithRed:green:blue:alpha:"), 0.45, 0.45, 0.48, 0.85);
+                (id)colorCls, S("colorWithRed:green:blue:alpha:"), 0.45, 0.45, 0.48, 0.85);
         }
     }
     if (bg) msg_id(g_button, "setBackgroundColor:", bg);
@@ -677,7 +677,7 @@ static void ensureOverlay(void) {
         Class colorCls = objc_getClass("UIColor");
         if (colorCls) {
             id bg = ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))objc_msgSend)(
-                (id)colCls, S("colorWithRed:green:blue:alpha:"), 0.10, 0.10, 0.12, 0.72);
+                (id)colorCls, S("colorWithRed:green:blue:alpha:"), 0.10, 0.10, 0.12, 0.72);
             msg_id(g_button, "setBackgroundColor:", bg);
             id white = msg0((id)colorCls, "whiteColor");
             ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(
