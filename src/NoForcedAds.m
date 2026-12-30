@@ -1,4 +1,4 @@
-// NoForcedAds 0.2.2
+// NoForcedAds 0.2.3
 // TrollFools injection prototype: suppress forced interstitial / banner ads only.
 // Rewarded-ad classes and shared show APIs (e.g. UnityAds show:placementId:)
 // are deliberately NOT hooked, so rewarded ads keep working as-is.
@@ -31,6 +31,7 @@ typedef struct { CGPoint origin; CGSize size; } CGRect;
 #define NULL_ID ((id)0)
 
 // ---- runtime / libc declarations (resolved dynamically in host process) ----
+extern void *_NSConcreteGlobalBlock;
 Class objc_getClass(const char *name);
 SEL sel_registerName(const char *name);
 id objc_msgSend(id self, SEL op, ...);
@@ -91,6 +92,7 @@ static int g_stateLoaded = 0;
 static long g_blockedInterstitial = 0;
 static long g_blockedBanner = 0;
 static id g_button = NULL_ID;
+static id g_close_button = NULL_ID;
 static Class g_buttonClass = NULL;
 
 static void loadState(void) {
@@ -509,7 +511,7 @@ static void injectSpeedToWebView(id view) {
 static void scanView(id view, int depth, int *budget) {
     if (!view || depth > 12 || *budget <= 0) return;
     (*budget)--;
-    if (view != g_button) {
+    if (view != g_button && view != g_close_button) {
         injectSpeedToWebView(view);
         const char *name = class_getName(object_getClass(view));
         if (name && isBannerClass(name)) {
@@ -613,12 +615,6 @@ static void showDiagnostic(void) {
         (id)alertCls, S("alertControllerWithTitle:message:preferredStyle:"),
         nsstr("NoForcedAds"), nsstr(buf), 1);
     if (!alert) return;
-    id dismissAct = ((id (*)(id, SEL, id, NSInteger, void (^)(id)))objc_msgSend)(
-        (id)actCls, S("actionWithTitle:style:handler:"), nsstr("Close Modal"), 2, ^(id action) {
-            (void)action;
-            dismissTopModal();
-        });
-    if (dismissAct) msg_id(alert, "addAction:", dismissAct);
     id ok = ((id (*)(id, SEL, id, NSInteger, id))objc_msgSend)(
         (id)actCls, S("actionWithTitle:style:handler:"), nsstr("OK"), 0, NULL_ID);
     if (ok) msg_id(alert, "addAction:", ok);
@@ -631,6 +627,11 @@ static void showDiagnostic(void) {
         ((void (*)(id, SEL, id, BOOL, id))objc_msgSend)(
             vc, S("presentViewController:animated:completion:"), alert, YES, NULL_ID);
     }
+}
+
+static void nfaCloseModal(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd; (void)sender;
+    dismissTopModal();
 }
 
 static void nfaToggle(id self, SEL _cmd, id sender) {
@@ -684,6 +685,7 @@ static void ensureOverlay(void) {
         class_addMethod(g_buttonClass, S("nfaToggle:"), (IMP)nfaToggle, "v@:@");
         class_addMethod(g_buttonClass, S("nfaPan:"), (IMP)nfaPan, "v@:@");
         class_addMethod(g_buttonClass, S("nfaLongPress:"), (IMP)nfaLongPress, "v@:@");
+        class_addMethod(g_buttonClass, S("nfaCloseModal:"), (IMP)nfaCloseModal, "v@:@");
         objc_registerClassPair(g_buttonClass);
     }
 
@@ -749,6 +751,52 @@ static void ensureOverlay(void) {
         msg_id(window, "addSubview:", g_button);
     }
     msg_id(window, "bringSubviewToFront:", g_button);
+
+    if (!g_close_button) {
+        g_close_button = ((id (*)(id, SEL, NSInteger))objc_msgSend)((id)g_buttonClass, S("buttonWithType:"), 0);
+        if (g_close_button) {
+            msg0(g_close_button, "retain");
+            CGRect bounds = ((CGRect (*)(id, SEL))objc_msgSend)(window, S("bounds"));
+            CGRect cframe = {{bounds.size.width - 92, 92}, {84, 28}};
+            ((void (*)(id, SEL, CGRect))objc_msgSend)(g_close_button, S("setFrame:"), cframe);
+            Class colorCls = objc_getClass("UIColor");
+            if (colorCls) {
+                id bg = ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))objc_msgSend)(
+                    (id)colorCls, S("colorWithRed:green:blue:alpha:"), 0.78, 0.16, 0.22, 0.88);
+                msg_id(g_close_button, "setBackgroundColor:", bg);
+                id white = msg0((id)colorCls, "whiteColor");
+                ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(
+                    g_close_button, S("setTitleColor:forState:"), white, 0);
+            }
+            id layer = msg0(g_close_button, "layer");
+            if (layer) {
+                ((void (*)(id, SEL, CGFloat))objc_msgSend)(layer, S("setCornerRadius:"), 14.0);
+                msg_void_bool(layer, "setMasksToBounds:", YES);
+            }
+            id titleLabel = msg0(g_close_button, "titleLabel");
+            if (titleLabel) {
+                Class fontCls = objc_getClass("UIFont");
+                if (fontCls) {
+                    id font = ((id (*)(id, SEL, CGFloat))objc_msgSend)(
+                        (id)fontCls, S("boldSystemFontOfSize:"), 12.0);
+                    msg_id(titleLabel, "setFont:", font);
+                }
+            }
+            ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(
+                g_close_button, S("setTitle:forState:"), nsstr("Close"), 0);
+            ((void (*)(id, SEL, id, SEL, NSUInteger))objc_msgSend)(
+                g_close_button, S("addTarget:action:forControlEvents:"),
+                g_close_button, S("nfaCloseModal:"), (NSUInteger)(1 << 6));
+        }
+    }
+    if (g_close_button) {
+        id csv = msg0(g_close_button, "superview");
+        if (csv != window) {
+            if (csv) msg0(g_close_button, "removeFromSuperview");
+            msg_id(window, "addSubview:", g_close_button);
+        }
+        msg_id(window, "bringSubviewToFront:", g_close_button);
+    }
 }
 
 // ---- periodic tick ----
