@@ -1,4 +1,4 @@
-// NoForcedAds 0.2.3
+// NoForcedAds 0.2.4
 // TrollFools injection prototype: suppress forced interstitial / banner ads only.
 // Rewarded-ad classes and shared show APIs (e.g. UnityAds show:placementId:)
 // are deliberately NOT hooked, so rewarded ads keep working as-is.
@@ -91,6 +91,8 @@ static int g_mode = 0; // 0: suppress+10x, 1: fast-forward(10x), 2: OFF
 static int g_stateLoaded = 0;
 static long g_blockedInterstitial = 0;
 static long g_blockedBanner = 0;
+static long g_closeAttemptCount = 0;
+static char g_lastDismissInfo[128] = "none";
 static id g_button = NULL_ID;
 static id g_close_button = NULL_ID;
 static Class g_buttonClass = NULL;
@@ -576,19 +578,85 @@ static void updateButtonTitle(void) {
     if (bg) msg_id(g_button, "setBackgroundColor:", bg);
 }
 
+static void flashCloseButtonFeedback(const char *label) {
+    if (!g_close_button) return;
+    ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(g_close_button, S("setTitle:forState:"), nsstr(label), 0);
+    Class colorCls = objc_getClass("UIColor");
+    if (colorCls) {
+        id bg = ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))objc_msgSend)(
+            (id)colorCls, S("colorWithRed:green:blue:alpha:"), 0.15, 0.45, 0.85, 0.95);
+        msg_id(g_close_button, "setBackgroundColor:", bg);
+    }
+}
+
+static void restoreCloseButtonStyle(void) {
+    if (!g_close_button) return;
+    ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(g_close_button, S("setTitle:forState:"), nsstr("Close"), 0);
+    Class colorCls = objc_getClass("UIColor");
+    if (colorCls) {
+        id bg = ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))objc_msgSend)(
+            (id)colorCls, S("colorWithRed:green:blue:alpha:"), 0.78, 0.16, 0.22, 0.88);
+        msg_id(g_close_button, "setBackgroundColor:", bg);
+    }
+}
+
 static void dismissTopModal(void) {
-    id win = keyWindow();
-    if (!win) return;
-    id vc = msg0(win, "rootViewController");
-    if (!vc) return;
-    id top = vc;
-    while (msg0(top, "presentedViewController")) {
+    g_closeAttemptCount++;
+    flashCloseButtonFeedback("Sent");
+    dispatch_after_f(dispatch_time(0, (int64_t)(0.8 * NSEC_PER_SEC)), MAIN_QUEUE, NULL,
+                     (void (*)(void *))restoreCloseButtonStyle);
+
+    Class appCls = objc_getClass("UIApplication");
+    if (!appCls) {
+        snprintf(g_lastDismissInfo, sizeof(g_lastDismissInfo), "no UIApplication");
+        return;
+    }
+    id app = msg0((id)appCls, "sharedApplication");
+    if (!app) {
+        snprintf(g_lastDismissInfo, sizeof(g_lastDismissInfo), "no app");
+        return;
+    }
+    id windows = msg0(app, "windows");
+    NSUInteger wcount = windows ? ((NSUInteger (*)(id, SEL))objc_msgSend)(windows, S("count")) : 0;
+
+    id rootWin = keyWindow();
+    id rootVC = rootWin ? msg0(rootWin, "rootViewController") : NULL_ID;
+    id top = rootVC;
+    while (top && msg0(top, "presentedViewController")) {
         top = msg0(top, "presentedViewController");
     }
-    if (top != vc) {
+
+    if (top && top != rootVC) {
+        const char *tname = class_getName(object_getClass(top));
         ((void (*)(id, SEL, BOOL, id))objc_msgSend)(
             top, S("dismissViewControllerAnimated:completion:"), YES, NULL_ID);
+        snprintf(g_lastDismissInfo, sizeof(g_lastDismissInfo), "dismissed %s", tname ? tname : "VC");
+        return;
     }
+
+    // Fallback: check secondary windows (e.g., alert/overlay windows)
+    for (NSUInteger i = wcount; i > 0; i--) {
+        id w = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(windows, S("objectAtIndex:"), i - 1);
+        if (!w || w == rootWin) continue;
+        const char *wname = class_getName(object_getClass(w));
+        if (wname && strcmp(wname, "UITextEffectsWindow") == 0) continue;
+        id wvc = msg0(w, "rootViewController");
+        id wtop = wvc;
+        while (wtop && msg0(wtop, "presentedViewController")) {
+            wtop = msg0(wtop, "presentedViewController");
+        }
+        if (wtop && wtop != g_button) {
+            const char *tname = class_getName(object_getClass(wtop));
+            msg_void_bool(w, "setHidden:", YES);
+            snprintf(g_lastDismissInfo, sizeof(g_lastDismissInfo), "hid win %s (%s)",
+                     wname ? wname : "win", tname ? tname : "vc");
+            return;
+        }
+    }
+
+    const char *rname = rootVC ? class_getName(object_getClass(rootVC)) : "nil";
+    snprintf(g_lastDismissInfo, sizeof(g_lastDismissInfo), "no modal (root=%s, wins=%lu)",
+             rname ? rname : "nil", (unsigned long)wcount);
 }
 
 static void showDiagnostic(void) {
@@ -607,10 +675,13 @@ static void showDiagnostic(void) {
              "Blocked interstitials: %ld\n"
              "Blocked banners: %ld\n"
              "AV hooks: %d\n"
-             "Timer hooks: %d",
+             "Timer hooks: %d\n"
+             "Close taps: %ld\n"
+             "Last close: %s",
              modeLabel(g_mode), g_mode,
              installed, total, g_blockedInterstitial, g_blockedBanner,
-             g_av_hooks_installed, g_timer_hooks_installed);
+             g_av_hooks_installed, g_timer_hooks_installed,
+             g_closeAttemptCount, g_lastDismissInfo);
     id alert = ((id (*)(id, SEL, id, id, NSInteger))objc_msgSend)(
         (id)alertCls, S("alertControllerWithTitle:message:preferredStyle:"),
         nsstr("NoForcedAds"), nsstr(buf), 1);
@@ -646,13 +717,12 @@ static void nfaToggle(id self, SEL _cmd, id sender) {
     }
 }
 
-static void nfaPan(id self, SEL _cmd, id gesture) {
-    (void)self; (void)_cmd;
-    if (!g_button || !gesture) return;
-    id superview = msg0(g_button, "superview");
+static void panView(id target, id gesture) {
+    if (!target || !gesture) return;
+    id superview = msg0(target, "superview");
     if (!superview) return;
     CGPoint tr = ((CGPoint (*)(id, SEL, id))objc_msgSend)(gesture, S("translationInView:"), superview);
-    CGRect fr = ((CGRect (*)(id, SEL))objc_msgSend)(g_button, S("frame"));
+    CGRect fr = ((CGRect (*)(id, SEL))objc_msgSend)(target, S("frame"));
     CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(superview, S("bounds"));
     fr.origin.x += tr.x;
     fr.origin.y += tr.y;
@@ -660,8 +730,18 @@ static void nfaPan(id self, SEL _cmd, id gesture) {
     if (fr.origin.y < 0) fr.origin.y = 0;
     if (fr.origin.x + fr.size.width > b.size.width) fr.origin.x = b.size.width - fr.size.width;
     if (fr.origin.y + fr.size.height > b.size.height) fr.origin.y = b.size.height - fr.size.height;
-    ((void (*)(id, SEL, CGRect))objc_msgSend)(g_button, S("setFrame:"), fr);
+    ((void (*)(id, SEL, CGRect))objc_msgSend)(target, S("setFrame:"), fr);
     ((void (*)(id, SEL, CGPoint, id))objc_msgSend)(gesture, S("setTranslation:inView:"), (CGPoint){0, 0}, superview);
+}
+
+static void nfaPan(id self, SEL _cmd, id gesture) {
+    (void)self; (void)_cmd;
+    panView(g_button, gesture);
+}
+
+static void nfaClosePan(id self, SEL _cmd, id gesture) {
+    (void)self; (void)_cmd;
+    panView(g_close_button, gesture);
 }
 
 static void nfaLongPress(id self, SEL _cmd, id gesture) {
@@ -686,6 +766,7 @@ static void ensureOverlay(void) {
         class_addMethod(g_buttonClass, S("nfaPan:"), (IMP)nfaPan, "v@:@");
         class_addMethod(g_buttonClass, S("nfaLongPress:"), (IMP)nfaLongPress, "v@:@");
         class_addMethod(g_buttonClass, S("nfaCloseModal:"), (IMP)nfaCloseModal, "v@:@");
+        class_addMethod(g_buttonClass, S("nfaClosePan:"), (IMP)nfaClosePan, "v@:@");
         objc_registerClassPair(g_buttonClass);
     }
 
@@ -787,6 +868,15 @@ static void ensureOverlay(void) {
             ((void (*)(id, SEL, id, SEL, NSUInteger))objc_msgSend)(
                 g_close_button, S("addTarget:action:forControlEvents:"),
                 g_close_button, S("nfaCloseModal:"), (NSUInteger)(1 << 6));
+            Class panCls2 = objc_getClass("UIPanGestureRecognizer");
+            if (panCls2) {
+                id pan2 = ((id (*)(id, SEL, id, SEL))objc_msgSend)(
+                    msg0((id)panCls2, "alloc"), S("initWithTarget:action:"), g_close_button, S("nfaClosePan:"));
+                if (pan2) {
+                    msg_id(g_close_button, "addGestureRecognizer:", pan2);
+                    msg0(pan2, "release");
+                }
+            }
         }
     }
     if (g_close_button) {
