@@ -93,7 +93,7 @@ static long g_blockedInterstitial = 0;
 static long g_blockedBanner = 0;
 static long g_closeAttemptCount = 0;
 static char g_lastDismissInfo[128] = "none";
-static int g_closeVisible = 0; // hidden by default; toggleable from diagnostic alert
+static int g_closeVisible = 0; // hidden by default; toggleable via 3-tap
 static long g_enabledButtonsCount = 0;
 static char g_lastEnableInfo[128] = "none";
 static id g_button = NULL_ID;
@@ -740,7 +740,7 @@ static void showDiagnostic(void) {
              "Exp enabled total: %ld\n"
              "Last exp: %s\n"
              "[Close tap x2 in 1.2s = toggle Close]\n"
-             "[Mode tap x3 in 1.5s = Enable btns]",
+             "[Mode tap x3 in 1.5s = toggle Close]",
              modeLabel(g_mode), g_mode,
              installed, total, g_blockedInterstitial, g_blockedBanner,
              g_av_hooks_installed, g_timer_hooks_installed,
@@ -764,13 +764,12 @@ static void showDiagnostic(void) {
     }
 }
 
-static void nfaCloseModal(id self, SEL _cmd, id sender) {
-    (void)self; (void)_cmd; (void)sender;
-    dismissTopModal();
-}
-
 static double g_lastToggleSec = 0.0;
 static int g_toggleStreak = 0;
+
+static double g_lastInteractSec = 0.0;
+static const double kIdleFadeSec = 3.0;
+static const CGFloat kIdleAlpha = 0.25;
 
 static double nfaNowSec(void) {
     Class dateCls = objc_getClass("NSDate");
@@ -780,8 +779,40 @@ static double nfaNowSec(void) {
     return ((double (*)(id, SEL))objc_msgSend)(nowObj, S("timeIntervalSinceReferenceDate"));
 }
 
+static void setOverlayAlpha(CGFloat alpha) {
+    if (g_button) {
+        ((void (*)(id, SEL, CGFloat))objc_msgSend)(g_button, S("setAlpha:"), alpha);
+    }
+    if (g_close_button) {
+        ((void (*)(id, SEL, CGFloat))objc_msgSend)(g_close_button, S("setAlpha:"), alpha);
+    }
+}
+
+static void markOverlayActive(void) {
+    g_lastInteractSec = nfaNowSec();
+    setOverlayAlpha(1.0);
+}
+
+static void updateOverlayFade(void) {
+    double now = nfaNowSec();
+    if (g_lastInteractSec <= 0.0) {
+        g_lastInteractSec = now;
+        return;
+    }
+    if ((now - g_lastInteractSec) >= kIdleFadeSec) {
+        setOverlayAlpha(kIdleAlpha);
+    }
+}
+
+static void nfaCloseModal(id self, SEL _cmd, id sender) {
+    (void)self; (void)_cmd; (void)sender;
+    markOverlayActive();
+    dismissTopModal();
+}
+
 static void nfaToggle(id self, SEL _cmd, id sender) {
     (void)self; (void)_cmd; (void)sender;
+    markOverlayActive();
     double now = nfaNowSec();
     if (g_lastToggleSec > 0.0 && (now - g_lastToggleSec) < 1.5) {
         g_toggleStreak++;
@@ -800,17 +831,20 @@ static void nfaToggle(id self, SEL _cmd, id sender) {
     }
     if (g_toggleStreak >= 3) {
         g_toggleStreak = 0;
-        enableDisabledButtonsExperiment();
-        flashCloseButtonFeedback("Enb!");
-        g_closeVisible = 1;
-        if (g_close_button) msg_void_bool(g_close_button, "setHidden:", NO);
-        dispatch_after_f(dispatch_time(0, (int64_t)(1.0 * NSEC_PER_SEC)), MAIN_QUEUE, NULL,
-                         (void (*)(void *))restoreCloseButtonStyle);
+        g_closeVisible = g_closeVisible ? 0 : 1;
+        if (g_closeVisible) {
+            enableDisabledButtonsExperiment();
+        }
+        restoreCloseButtonStyle();
+        if (g_close_button) {
+            msg_void_bool(g_close_button, "setHidden:", g_closeVisible ? NO : YES);
+        }
     }
 }
 
 static void panView(id target, id gesture) {
     if (!target || !gesture) return;
+    markOverlayActive();
     id superview = msg0(target, "superview");
     if (!superview) return;
     CGPoint tr = ((CGPoint (*)(id, SEL, id))objc_msgSend)(gesture, S("translationInView:"), superview);
@@ -839,6 +873,7 @@ static void nfaClosePan(id self, SEL _cmd, id gesture) {
 static void nfaLongPress(id self, SEL _cmd, id gesture) {
     (void)self; (void)_cmd;
     if (!gesture) return;
+    markOverlayActive();
     NSInteger st = ((NSInteger (*)(id, SEL))objc_msgSend)(gesture, S("state"));
     if (st == 1) { // UIGestureRecognizerStateBegan
         showDiagnostic();
@@ -861,6 +896,8 @@ static void ensureOverlay(void) {
         class_addMethod(g_buttonClass, S("nfaClosePan:"), (IMP)nfaClosePan, "v@:@");
         objc_registerClassPair(g_buttonClass);
     }
+
+    int createdAny = 0;
 
     if (!g_button) {
         g_button = ((id (*)(id, SEL, NSInteger))objc_msgSend)((id)g_buttonClass, S("buttonWithType:"), 0);
@@ -916,6 +953,7 @@ static void ensureOverlay(void) {
             }
         }
         updateButtonTitle();
+        createdAny = 1;
     }
 
     id superview = msg0(g_button, "superview");
@@ -969,6 +1007,7 @@ static void ensureOverlay(void) {
                     msg0(pan2, "release");
                 }
             }
+            createdAny = 1;
         }
     }
     if (g_close_button) {
@@ -980,6 +1019,10 @@ static void ensureOverlay(void) {
         msg_void_bool(g_close_button, "setHidden:", g_closeVisible ? NO : YES);
         msg_id(window, "bringSubviewToFront:", g_close_button);
     }
+
+    if (createdAny) {
+        markOverlayActive();
+    }
 }
 
 // ---- periodic tick ----
@@ -990,6 +1033,7 @@ static void tick(void *ctx) {
     installAVSpeedHooks();
     installTimerSpeedHooks();
     ensureOverlay();
+    updateOverlayFade();
     id window = keyWindow();
     if (window) {
         int budget = 3000;
