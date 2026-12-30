@@ -707,7 +707,7 @@ static void ensureOverlay(void) {
                 msg0((id)panCls, "alloc"), S("initWithTarget:action:"), g_button, S("nfaPan:"));
             if (pan) {
                 msg_id(g_button, "addGestureRecognizer:", pan);
-                objc_release(pan);
+                msg0(pan, "release");
             }
         }
         Class longCls = objc_getClass("UILongPressGestureRecognizer");
@@ -717,7 +717,7 @@ static void ensureOverlay(void) {
             if (lp) {
                 ((void (*)(id, SEL, double))objc_msgSend)(lp, S("setMinimumPressDuration:"), 0.6);
                 msg_id(g_button, "addGestureRecognizer:", lp);
-                objc_release(lp);
+                msg0(lp, "release");
             }
         }
         updateButtonTitle();
