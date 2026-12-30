@@ -1,4 +1,4 @@
-// NoForcedAds 0.2.0
+// NoForcedAds 0.2.1
 // TrollFools injection prototype: suppress forced interstitial / banner ads only.
 // Rewarded-ad classes and shared show APIs (e.g. UnityAds show:placementId:)
 // are deliberately NOT hooked, so rewarded ads keep working as-is.
@@ -87,7 +87,7 @@ static id nsstr(const char *utf8) {
 }
 
 // ---- state ----
-static int g_mode = 0; // 0: suppress+10x, 1: fast-forward(10x), 2: OFF          // blocking ON by default
+static int g_mode = 0; // 0: suppress+10x, 1: fast-forward(10x), 2: OFF
 static int g_stateLoaded = 0;
 static long g_blockedInterstitial = 0;
 static long g_blockedBanner = 0;
@@ -177,7 +177,7 @@ static void hook_gad_present(id self, SEL _cmd, id rootVC) {
 // original can be called when blocking is OFF.
 #define DEFINE_SUPPRESS(name, className, selName, counter)                                     \
     static void name(id self, SEL _cmd) {                                                      \
-        if (g_mode != 0) {                                                                      \
+        if (g_mode != 0) {                                                                     \
             IMP orig = origFor(className, selName);                                            \
             if (orig) ((void (*)(id, SEL))orig)(self, _cmd);                                   \
             return;                                                                            \
@@ -186,7 +186,7 @@ static void hook_gad_present(id self, SEL _cmd, id rootVC) {
     }
 #define DEFINE_SUPPRESS1(name, className, selName, counter)                                    \
     static void name(id self, SEL _cmd, id arg) {                                              \
-        if (g_mode != 0) {                                                                      \
+        if (g_mode != 0) {                                                                     \
             IMP orig = origFor(className, selName);                                            \
             if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, arg);                          \
             return;                                                                            \
@@ -195,7 +195,7 @@ static void hook_gad_present(id self, SEL _cmd, id rootVC) {
     }
 #define DEFINE_SUPPRESS2(name, className, selName, counter)                                    \
     static void name(id self, SEL _cmd, id a, id b) {                                          \
-        if (g_mode != 0) {                                                                      \
+        if (g_mode != 0) {                                                                     \
             IMP orig = origFor(className, selName);                                            \
             if (orig) ((void (*)(id, SEL, id, id))orig)(self, _cmd, a, b);                     \
             return;                                                                            \
@@ -204,7 +204,7 @@ static void hook_gad_present(id self, SEL _cmd, id rootVC) {
     }
 #define DEFINE_BANNER_LOAD(name, className, selName)                                           \
     static void name(id self, SEL _cmd) {                                                      \
-        if (g_mode != 0) {                                                                      \
+        if (g_mode != 0) {                                                                     \
             IMP orig = origFor(className, selName);                                            \
             if (orig) ((void (*)(id, SEL))orig)(self, _cmd);                                   \
             return;                                                                            \
@@ -238,13 +238,10 @@ static void hook_gad_banner_load(id self, SEL _cmd, id request) {
     msg_void_bool(self, "setHidden:", YES);
 }
 
-
 // ---- newer SDKs / formats (0.2.0) ----
-// Completion-handler load suppression shared by AdMob App Open and Pangle:
-// completion(ad, error) is called back with an error, like a no-fill.
 #define DEFINE_LOAD_FAIL3(name, className, selName)                                            \
     static void name(id self, SEL _cmd, id a, id b, GADCompletion completion) {                \
-        if (g_mode != 0) {                                                                      \
+        if (g_mode != 0) {                                                                     \
             IMP orig = origFor(className, selName);                                            \
             if (orig) ((void (*)(id, SEL, id, id, GADCompletion))orig)(self, _cmd, a, b, completion); \
             return;                                                                            \
@@ -254,13 +251,11 @@ static void hook_gad_banner_load(id self, SEL _cmd, id request) {
             completion(NULL_ID, makeError());                                                  \
         }                                                                                      \
     }
-// Present suppression that notifies the delegate it failed / was dismissed,
-// so games waiting on a close callback can move on.
 #define DEFINE_PRESENT_FAIL(name, className, selName, delegateSel, failSel)                    \
     static void name(id self, SEL _cmd, id rootVC) {                                           \
-        if (g_mode != 0) {                                                                      \
+        if (g_mode != 0) {                                                                     \
             IMP orig = origFor(className, selName);                                            \
-            if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, rootVC);                      \
+            if (orig) ((void (*)(id, SEL, id))orig)(self, _cmd, rootVC);                       \
             return;                                                                            \
         }                                                                                      \
         g_blockedInterstitial++;                                                               \
@@ -365,10 +360,6 @@ static void installHooks(void) {
         if (!m) continue;
         IMP orig = method_getImplementation(m);
         const char *types = method_getTypeEncoding(m);
-        // Adding the replacement as an override on this exact class keeps a
-        // shared superclass implementation (e.g. rewarded sibling classes)
-        // untouched. If the method is defined directly on the class,
-        // class_addMethod fails and we swap the implementation instead.
         if (!class_addMethod(target, sel, h->replacement, types)) {
             method_setImplementation(m, h->replacement);
         }
@@ -432,6 +423,54 @@ static void installAVSpeedHooks(void) {
         method_setImplementation(rateM, (IMP)hook_av_set_rate);
     }
     g_av_hooks_installed = 1;
+}
+
+// ---- NSTimer 10x acceleration (g_mode == 1 only) ----
+static IMP g_orig_timer_sched_block = NULL;
+static IMP g_orig_timer_sched_target = NULL;
+static int g_timer_hooks_installed = 0;
+
+static double nfa_scale_timer_interval(double interval) {
+    if (g_mode == 1 && interval >= 0.5) {
+        double scaled = interval / 10.0;
+        return scaled < 0.05 ? 0.05 : scaled;
+    }
+    return interval;
+}
+
+static id hook_timer_sched_block(id self, SEL _cmd, double interval, BOOL repeats, id block) {
+    double next = nfa_scale_timer_interval(interval);
+    if (g_orig_timer_sched_block) {
+        return ((id (*)(id, SEL, double, BOOL, id))g_orig_timer_sched_block)(self, _cmd, next, repeats, block);
+    }
+    return NULL_ID;
+}
+
+static id hook_timer_sched_target(id self, SEL _cmd, double interval, id target, SEL selector, id userInfo, BOOL repeats) {
+    double next = nfa_scale_timer_interval(interval);
+    if (g_orig_timer_sched_target) {
+        return ((id (*)(id, SEL, double, id, SEL, id, BOOL))g_orig_timer_sched_target)(
+            self, _cmd, next, target, selector, userInfo, repeats);
+    }
+    return NULL_ID;
+}
+
+static void installTimerSpeedHooks(void) {
+    if (g_timer_hooks_installed) return;
+    Class timerCls = objc_getClass("NSTimer");
+    if (!timerCls) return;
+    Class meta = object_getClass((id)timerCls);
+    Method mBlock = class_getInstanceMethod(meta, S("scheduledTimerWithTimeInterval:repeats:block:"));
+    Method mTarget = class_getInstanceMethod(meta, S("scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:"));
+    if (mBlock) {
+        g_orig_timer_sched_block = method_getImplementation(mBlock);
+        method_setImplementation(mBlock, (IMP)hook_timer_sched_block);
+    }
+    if (mTarget) {
+        g_orig_timer_sched_target = method_getImplementation(mTarget);
+        method_setImplementation(mTarget, (IMP)hook_timer_sched_target);
+    }
+    g_timer_hooks_installed = 1;
 }
 
 static void injectSpeedToWebView(id view) {
@@ -549,11 +588,13 @@ static void showDiagnostic(void) {
     snprintf(buf, sizeof(buf),
              "Mode: %s (%d)\n"
              "Hooks installed: %d/%d\n"
-             "Blocked interstitials: %d\n"
-             "Blocked banners: %d\n"
-             "AV hooks: %d",
+             "Blocked interstitials: %ld\n"
+             "Blocked banners: %ld\n"
+             "AV hooks: %d\n"
+             "Timer hooks: %d",
              modeLabel(g_mode), g_mode,
-             installed, total, g_blockedInterstitial, g_blockedBanner, g_av_hooks_installed);
+             installed, total, g_blockedInterstitial, g_blockedBanner,
+             g_av_hooks_installed, g_timer_hooks_installed);
     id alert = ((id (*)(id, SEL, id, id, NSInteger))objc_msgSend)(
         (id)alertCls, S("alertControllerWithTitle:message:preferredStyle:"),
         nsstr("NoForcedAds"), nsstr(buf), 1);
@@ -591,8 +632,13 @@ static void nfaPan(id self, SEL _cmd, id gesture) {
     if (!superview) return;
     CGPoint tr = ((CGPoint (*)(id, SEL, id))objc_msgSend)(gesture, S("translationInView:"), superview);
     CGRect fr = ((CGRect (*)(id, SEL))objc_msgSend)(g_button, S("frame"));
+    CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(superview, S("bounds"));
     fr.origin.x += tr.x;
     fr.origin.y += tr.y;
+    if (fr.origin.x < 0) fr.origin.x = 0;
+    if (fr.origin.y < 0) fr.origin.y = 0;
+    if (fr.origin.x + fr.size.width > b.size.width) fr.origin.x = b.size.width - fr.size.width;
+    if (fr.origin.y + fr.size.height > b.size.height) fr.origin.y = b.size.height - fr.size.height;
     ((void (*)(id, SEL, CGRect))objc_msgSend)(g_button, S("setFrame:"), fr);
     ((void (*)(id, SEL, CGPoint, id))objc_msgSend)(gesture, S("setTranslation:inView:"), (CGPoint){0, 0}, superview);
 }
@@ -631,7 +677,7 @@ static void ensureOverlay(void) {
         Class colorCls = objc_getClass("UIColor");
         if (colorCls) {
             id bg = ((id (*)(id, SEL, CGFloat, CGFloat, CGFloat, CGFloat))objc_msgSend)(
-                (id)colorCls, S("colorWithRed:green:blue:alpha:"), 0.10, 0.10, 0.12, 0.72);
+                (id)colCls, S("colorWithRed:green:blue:alpha:"), 0.10, 0.10, 0.12, 0.72);
             msg_id(g_button, "setBackgroundColor:", bg);
             id white = msg0((id)colorCls, "whiteColor");
             ((void (*)(id, SEL, id, NSUInteger))objc_msgSend)(
@@ -659,7 +705,10 @@ static void ensureOverlay(void) {
         if (panCls) {
             id pan = ((id (*)(id, SEL, id, SEL))objc_msgSend)(
                 msg0((id)panCls, "alloc"), S("initWithTarget:action:"), g_button, S("nfaPan:"));
-            if (pan) msg_id(g_button, "addGestureRecognizer:", pan);
+            if (pan) {
+                msg_id(g_button, "addGestureRecognizer:", pan);
+                objc_release(pan);
+            }
         }
         Class longCls = objc_getClass("UILongPressGestureRecognizer");
         if (longCls) {
@@ -668,6 +717,7 @@ static void ensureOverlay(void) {
             if (lp) {
                 ((void (*)(id, SEL, double))objc_msgSend)(lp, S("setMinimumPressDuration:"), 0.6);
                 msg_id(g_button, "addGestureRecognizer:", lp);
+                objc_release(lp);
             }
         }
         updateButtonTitle();
@@ -687,6 +737,7 @@ static void tick(void *ctx) {
     loadState();
     installHooks();
     installAVSpeedHooks();
+    installTimerSpeedHooks();
     ensureOverlay();
     id window = keyWindow();
     if (window) {
