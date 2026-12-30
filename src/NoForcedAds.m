@@ -1,4 +1,4 @@
-// NoForcedAds 0.2.5-exp
+// NoForcedAds 0.2.6-exp
 // TrollFools injection prototype: suppress forced interstitial / banner ads only.
 // Rewarded-ad classes and shared show APIs (e.g. UnityAds show:placementId:)
 // are deliberately NOT hooked, so rewarded ads keep working as-is.
@@ -50,8 +50,6 @@ id objc_retain(id obj);
 void *Block_copy(const void *block);
 void Block_release(const void *block);
 
-typedef uint64_t mach_timebase_info_data_t_dummy;
-uint64_t mach_absolute_time(void);
 int strcmp(const char *a, const char *b);
 size_t strlen(const char *s);
 int snprintf(char *buf, size_t size, const char *fmt, ...);
@@ -711,6 +709,7 @@ static void enableDisabledButtonsExperiment(void) {
              enabledThisRun, (unsigned long)wcount);
 }
 
+static void toggleCloseVisibility(void) __attribute__((unused));
 static void toggleCloseVisibility(void) {
     g_closeVisible = g_closeVisible ? 0 : 1;
     if (g_close_button) {
@@ -770,19 +769,26 @@ static void nfaCloseModal(id self, SEL _cmd, id sender) {
     dismissTopModal();
 }
 
-static uint64_t g_lastToggleTime = 0;
+static double g_lastToggleSec = 0.0;
 static int g_toggleStreak = 0;
+
+static double nfaNowSec(void) {
+    Class dateCls = objc_getClass("NSDate");
+    if (!dateCls) return 0.0;
+    id nowObj = msg0((id)dateCls, "date");
+    if (!nowObj) return 0.0;
+    return ((double (*)(id, SEL))objc_msgSend)(nowObj, S("timeIntervalSinceReferenceDate"));
+}
 
 static void nfaToggle(id self, SEL _cmd, id sender) {
     (void)self; (void)_cmd; (void)sender;
-    uint64_t now = mach_absolute_time();
-    // ~1.5s window on arm64 (roughly 36e6 ticks at 24MHz; conservative fallback check)
-    if (g_lastToggleTime != 0 && (now - g_lastToggleTime) < 40000000ULL) {
+    double now = nfaNowSec();
+    if (g_lastToggleSec > 0.0 && (now - g_lastToggleSec) < 1.5) {
         g_toggleStreak++;
     } else {
         g_toggleStreak = 1;
     }
-    g_lastToggleTime = now;
+    g_lastToggleSec = now;
 
     g_mode = (g_mode + 1) % 3;
     saveState();
@@ -796,6 +802,7 @@ static void nfaToggle(id self, SEL _cmd, id sender) {
         g_toggleStreak = 0;
         enableDisabledButtonsExperiment();
         flashCloseButtonFeedback("Enb!");
+        g_closeVisible = 1;
         if (g_close_button) msg_void_bool(g_close_button, "setHidden:", NO);
         dispatch_after_f(dispatch_time(0, (int64_t)(1.0 * NSEC_PER_SEC)), MAIN_QUEUE, NULL,
                          (void (*)(void *))restoreCloseButtonStyle);
