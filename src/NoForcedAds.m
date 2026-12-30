@@ -1,4 +1,4 @@
-// NoForcedAds 0.2.1
+// NoForcedAds 0.2.2
 // TrollFools injection prototype: suppress forced interstitial / banner ads only.
 // Rewarded-ad classes and shared show APIs (e.g. UnityAds show:placementId:)
 // are deliberately NOT hooked, so rewarded ads keep working as-is.
@@ -46,7 +46,6 @@ IMP method_setImplementation(Method m, IMP imp);
 Class objc_allocateClassPair(Class superclass, const char *name, size_t extraBytes);
 void objc_registerClassPair(Class cls);
 id objc_retain(id obj);
-void objc_release(id obj);
 void *Block_copy(const void *block);
 void Block_release(const void *block);
 
@@ -575,6 +574,21 @@ static void updateButtonTitle(void) {
     if (bg) msg_id(g_button, "setBackgroundColor:", bg);
 }
 
+static void dismissTopModal(void) {
+    id win = keyWindow();
+    if (!win) return;
+    id vc = msg0(win, "rootViewController");
+    if (!vc) return;
+    id top = vc;
+    while (msg0(top, "presentedViewController")) {
+        top = msg0(top, "presentedViewController");
+    }
+    if (top != vc) {
+        ((void (*)(id, SEL, BOOL, id))objc_msgSend)(
+            top, S("dismissViewControllerAnimated:completion:"), YES, NULL_ID);
+    }
+}
+
 static void showDiagnostic(void) {
     Class alertCls = objc_getClass("UIAlertController");
     Class actCls = objc_getClass("UIAlertAction");
@@ -599,6 +613,12 @@ static void showDiagnostic(void) {
         (id)alertCls, S("alertControllerWithTitle:message:preferredStyle:"),
         nsstr("NoForcedAds"), nsstr(buf), 1);
     if (!alert) return;
+    id dismissAct = ((id (*)(id, SEL, id, NSInteger, void (^)(id)))objc_msgSend)(
+        (id)actCls, S("actionWithTitle:style:handler:"), nsstr("Close Modal"), 2, ^(id action) {
+            (void)action;
+            dismissTopModal();
+        });
+    if (dismissAct) msg_id(alert, "addAction:", dismissAct);
     id ok = ((id (*)(id, SEL, id, NSInteger, id))objc_msgSend)(
         (id)actCls, S("actionWithTitle:style:handler:"), nsstr("OK"), 0, NULL_ID);
     if (ok) msg_id(alert, "addAction:", ok);
