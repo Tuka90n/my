@@ -1,4 +1,4 @@
-// NoForcedAds 0.2.4
+// NoForcedAds 0.2.5-exp
 // TrollFools injection prototype: suppress forced interstitial / banner ads only.
 // Rewarded-ad classes and shared show APIs (e.g. UnityAds show:placementId:)
 // are deliberately NOT hooked, so rewarded ads keep working as-is.
@@ -50,6 +50,8 @@ id objc_retain(id obj);
 void *Block_copy(const void *block);
 void Block_release(const void *block);
 
+typedef uint64_t mach_timebase_info_data_t_dummy;
+uint64_t mach_absolute_time(void);
 int strcmp(const char *a, const char *b);
 size_t strlen(const char *s);
 int snprintf(char *buf, size_t size, const char *fmt, ...);
@@ -93,6 +95,9 @@ static long g_blockedInterstitial = 0;
 static long g_blockedBanner = 0;
 static long g_closeAttemptCount = 0;
 static char g_lastDismissInfo[128] = "none";
+static int g_closeVisible = 0; // hidden by default; toggleable from diagnostic alert
+static long g_enabledButtonsCount = 0;
+static char g_lastEnableInfo[128] = "none";
 static id g_button = NULL_ID;
 static id g_close_button = NULL_ID;
 static Class g_buttonClass = NULL;
@@ -659,6 +664,60 @@ static void dismissTopModal(void) {
              rname ? rname : "nil", (unsigned long)wcount);
 }
 
+static void scanAndEnableButtons(id view, int depth, int *budget, long *enabledThisRun) {
+    if (!view || depth > 24 || *budget <= 0) return;
+    (*budget)--;
+    if (view != g_button && view != g_close_button) {
+        Class btnCls = objc_getClass("UIButton");
+        if (btnCls && ((BOOL (*)(id, SEL, Class))objc_msgSend)(view, S("isKindOfClass:"), btnCls)) {
+            BOOL isEnabled = msg_bool0(view, "isEnabled");
+            if (!isEnabled) {
+                msg_void_bool(view, "setEnabled:", YES);
+                ((void (*)(id, SEL, CGFloat))objc_msgSend)(view, S("setAlpha:"), 1.0);
+                (*enabledThisRun)++;
+                g_enabledButtonsCount++;
+            }
+        }
+    }
+    id subviews = msg0(view, "subviews");
+    if (!subviews) return;
+    NSUInteger count = ((NSUInteger (*)(id, SEL))objc_msgSend)(subviews, S("count"));
+    for (NSUInteger i = 0; i < count; i++) {
+        id child = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(subviews, S("objectAtIndex:"), i);
+        scanAndEnableButtons(child, depth + 1, budget, enabledThisRun);
+        if (*budget <= 0) return;
+    }
+}
+
+static void enableDisabledButtonsExperiment(void) {
+    Class appCls = objc_getClass("UIApplication");
+    if (!appCls) {
+        snprintf(g_lastEnableInfo, sizeof(g_lastEnableInfo), "no UIApplication");
+        return;
+    }
+    id app = msg0((id)appCls, "sharedApplication");
+    id windows = app ? msg0(app, "windows") : NULL_ID;
+    NSUInteger wcount = windows ? ((NSUInteger (*)(id, SEL))objc_msgSend)(windows, S("count")) : 0;
+    long enabledThisRun = 0;
+    int budget = 6000;
+    for (NSUInteger i = 0; i < wcount; i++) {
+        id w = ((id (*)(id, SEL, NSUInteger))objc_msgSend)(windows, S("objectAtIndex:"), i);
+        if (!w) continue;
+        const char *wname = class_getName(object_getClass(w));
+        if (wname && strcmp(wname, "UITextEffectsWindow") == 0) continue;
+        scanAndEnableButtons(w, 0, &budget, &enabledThisRun);
+    }
+    snprintf(g_lastEnableInfo, sizeof(g_lastEnableInfo), "enabled %ld (wins=%lu)",
+             enabledThisRun, (unsigned long)wcount);
+}
+
+static void toggleCloseVisibility(void) {
+    g_closeVisible = g_closeVisible ? 0 : 1;
+    if (g_close_button) {
+        msg_void_bool(g_close_button, "setHidden:", g_closeVisible ? NO : YES);
+    }
+}
+
 static void showDiagnostic(void) {
     Class alertCls = objc_getClass("UIAlertController");
     Class actCls = objc_getClass("UIAlertAction");
@@ -677,11 +736,17 @@ static void showDiagnostic(void) {
              "AV hooks: %d\n"
              "Timer hooks: %d\n"
              "Close taps: %ld\n"
-             "Last close: %s",
+             "Last close: %s\n"
+             "Close visible: %d\n"
+             "Exp enabled total: %ld\n"
+             "Last exp: %s\n"
+             "[Close tap x2 in 1.2s = toggle Close]\n"
+             "[Mode tap x3 in 1.5s = Enable btns]",
              modeLabel(g_mode), g_mode,
              installed, total, g_blockedInterstitial, g_blockedBanner,
              g_av_hooks_installed, g_timer_hooks_installed,
-             g_closeAttemptCount, g_lastDismissInfo);
+             g_closeAttemptCount, g_lastDismissInfo,
+             g_closeVisible, g_enabledButtonsCount, g_lastEnableInfo);
     id alert = ((id (*)(id, SEL, id, id, NSInteger))objc_msgSend)(
         (id)alertCls, S("alertControllerWithTitle:message:preferredStyle:"),
         nsstr("NoForcedAds"), nsstr(buf), 1);
@@ -705,8 +770,20 @@ static void nfaCloseModal(id self, SEL _cmd, id sender) {
     dismissTopModal();
 }
 
+static uint64_t g_lastToggleTime = 0;
+static int g_toggleStreak = 0;
+
 static void nfaToggle(id self, SEL _cmd, id sender) {
     (void)self; (void)_cmd; (void)sender;
+    uint64_t now = mach_absolute_time();
+    // ~1.5s window on arm64 (roughly 36e6 ticks at 24MHz; conservative fallback check)
+    if (g_lastToggleTime != 0 && (now - g_lastToggleTime) < 40000000ULL) {
+        g_toggleStreak++;
+    } else {
+        g_toggleStreak = 1;
+    }
+    g_lastToggleTime = now;
+
     g_mode = (g_mode + 1) % 3;
     saveState();
     updateButtonTitle();
@@ -714,6 +791,14 @@ static void nfaToggle(id self, SEL _cmd, id sender) {
     if (win) {
         int budget = 3000;
         scanView(win, 0, &budget);
+    }
+    if (g_toggleStreak >= 3) {
+        g_toggleStreak = 0;
+        enableDisabledButtonsExperiment();
+        flashCloseButtonFeedback("Enb!");
+        if (g_close_button) msg_void_bool(g_close_button, "setHidden:", NO);
+        dispatch_after_f(dispatch_time(0, (int64_t)(1.0 * NSEC_PER_SEC)), MAIN_QUEUE, NULL,
+                         (void (*)(void *))restoreCloseButtonStyle);
     }
 }
 
@@ -885,6 +970,7 @@ static void ensureOverlay(void) {
             if (csv) msg0(g_close_button, "removeFromSuperview");
             msg_id(window, "addSubview:", g_close_button);
         }
+        msg_void_bool(g_close_button, "setHidden:", g_closeVisible ? NO : YES);
         msg_id(window, "bringSubviewToFront:", g_close_button);
     }
 }
